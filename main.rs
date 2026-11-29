@@ -9,7 +9,7 @@ use windows::Win32::{
     Foundation::{BOOL, HWND, LPARAM},
     System::{
         Com::{
-            CoCreateInstance, CoInitializeEx, CLSCTX_LOCAL_SERVER,
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_LOCAL_SERVER,
             COINIT_APARTMENTTHREADED, IServiceProvider,
         },
         Variant::VARIANT,
@@ -19,6 +19,7 @@ use windows::Win32::{
         IShellBrowser, IShellWindows, IShellView, IShellItem, IFolderView,
         ShellWindows, SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING, SVGIO_SELECTION,
         IShellItemArray, IShellFolderViewDual, Folder2, IWebBrowser2,
+        FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
     },
     UI::WindowsAndMessaging::{
         GetForegroundWindow, MessageBoxW, MB_ICONINFORMATION, MB_OK,
@@ -279,8 +280,8 @@ unsafe fn folder_path(dispatch: &IDispatch) -> String {
     }
 }
 
-unsafe fn explorer_path() -> Result<String> {
-    info!("explorer_path:-->");
+unsafe fn active_window_path() -> Result<String> {
+    info!("active_window_path:-->");
 
     info!("Initializing COM");
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -293,10 +294,32 @@ unsafe fn explorer_path() -> Result<String> {
         window_desc(fg)
     );
     if fg.0.is_null() {
-        warn!("No foreground window, cannot resolve explorer directory");
+        warn!("No foreground window, cannot resolve active window directory");
         return Ok(String::new());
     }
 
+    let mut class_name = [0u16; 64];
+    let class_len = GetClassNameW(fg, &mut class_name).max(0) as usize;
+    let class_name = String::from_utf16_lossy(&class_name[..class_len]);
+    let explorer_active = matches!(class_name.as_str(), "CabinetWClass" | "ExploreWClass");
+    let desktop_or_taskbar_active = matches!(
+        class_name.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd"
+    );
+
+    let path = if explorer_active {
+        explorer_folder_path(fg)?
+    } else if desktop_or_taskbar_active {
+        user_desktop_path()?
+    } else {
+        user_home_path()
+    };
+
+    info!("active_window_path:<-- {}", path);
+    Ok(path)
+}
+
+unsafe fn explorer_folder_path(fg: HWND) -> Result<String> {
     info!("Creating ShellWindows instance");
     let shell_windows: IShellWindows =
         CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
@@ -315,8 +338,22 @@ unsafe fn explorer_path() -> Result<String> {
         None => warn!("No shell window matches the foreground window"),
     }
 
-    info!("explorer_path:<-- {}", path);
     Ok(path)
+}
+
+unsafe fn user_desktop_path() -> Result<String> {
+    let desktop_path = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+    let result = desktop_path.to_string();
+    CoTaskMemFree(Some(desktop_path.0 as *const core::ffi::c_void));
+    let path = result?;
+    info!("Using current user's desktop path: {}", path);
+    Ok(path)
+}
+
+fn user_home_path() -> String {
+    let path = env::var("USERPROFILE").unwrap_or_default();
+    info!("Using user home path: {}", path);
+    path
 }
 
 unsafe fn to_browser(dispatch: &IDispatch) -> Option<IShellBrowser> {
@@ -456,8 +493,8 @@ fn main() -> Result<()> {
     info!("Target executable: {}", &target_exe);
     info!("Target arguments: {:?}", target_args);
 
-    // Get the current directory from Explorer
-    let result = unsafe { explorer_path() };
+    // Get the current directory from the active window
+    let result = unsafe { active_window_path() };
     match result {
         Ok(path) => {
             let needs_msys_env = is_msys_or_gitbash(&target_exe);
