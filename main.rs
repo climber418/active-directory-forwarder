@@ -9,7 +9,7 @@ use windows::Win32::{
     Foundation::{BOOL, HWND, LPARAM},
     System::{
         Com::{
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_LOCAL_SERVER,
+            CoCreateInstance, CoInitializeEx, CLSCTX_LOCAL_SERVER,
             COINIT_APARTMENTTHREADED, IServiceProvider,
         },
         Variant::VARIANT,
@@ -19,7 +19,6 @@ use windows::Win32::{
         IShellBrowser, IShellWindows, IShellView, IShellItem, IFolderView,
         ShellWindows, SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING, SVGIO_SELECTION,
         IShellItemArray, IShellFolderViewDual, Folder2, IWebBrowser2,
-        FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
     },
     UI::WindowsAndMessaging::{
         GetForegroundWindow, MessageBoxW, MB_ICONINFORMATION, MB_OK,
@@ -310,7 +309,7 @@ unsafe fn active_window_path() -> Result<String> {
     let path = if explorer_active {
         explorer_folder_path(fg)?
     } else if desktop_or_taskbar_active {
-        user_desktop_path()?
+        user_desktop_path()
     } else {
         user_home_path()
     };
@@ -341,17 +340,18 @@ unsafe fn explorer_folder_path(fg: HWND) -> Result<String> {
     Ok(path)
 }
 
-unsafe fn user_desktop_path() -> Result<String> {
-    let desktop_path = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
-    let result = desktop_path.to_string();
-    CoTaskMemFree(Some(desktop_path.0 as *const core::ffi::c_void));
-    let path = result?;
+fn user_desktop_path() -> String {
+    let path = dirs::desktop_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
     info!("Using current user's desktop path: {}", path);
-    Ok(path)
+    path
 }
 
 fn user_home_path() -> String {
-    let path = env::var("USERPROFILE").unwrap_or_default();
+    let path = dirs::home_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
     info!("Using user home path: {}", path);
     path
 }
@@ -476,97 +476,61 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     info!("Command line arguments:{}: {:?}",args.len(), args);
 
-    // If no arguments, use the executable itself as target
-    let target_exe = if args.len() >= 1 {
-        args[1].clone()
-    } else {
-        info!("No target executable specified, using self as target");
+    let Some(target_exe) = args.get(1).map(String::as_str) else {
+        info!("No target executable specified");
         return Ok(());
     };
 
-    let target_args = if args.len() >= 2 {
-        &args[2..]
-    } else {
-        &[]
+    let target_args: &[String] = match args.get(2..) {
+        Some(args) => args,
+        None => &[],
     };
 
-    info!("Target executable: {}", &target_exe);
+    info!("Target executable: {}", target_exe);
     info!("Target arguments: {:?}", target_args);
 
     // Get the current directory from the active window
-    let result = unsafe { active_window_path() };
-    match result {
-        Ok(path) => {
-            let needs_msys_env = is_msys_or_gitbash(&target_exe);
-
-            if path.is_empty() {
-                warn!("Explorer directory path is empty, launching without setting working directory");
-                // Launch without setting working directory
-                let mut cmd = Command::new(&target_exe);
-                cmd.args(target_args);
-
-                if needs_msys_env {
-                    cmd.env("CHERE_INVOKING", "1")
-                       .env("MSYS2_PATH_TYPE", "inherit");
-                }
-
-                match cmd.spawn() {
-                    Ok(child) => {
-                        info!("Successfully launched {} with PID: {} (no working directory set)", &target_exe, child.id());
-                    }
-                    Err(e) => {
-                        error!("Failed to launch {}: {:?}", &target_exe, e);
-                    }
-                }
-            } else {
-                info!("Working directory from Explorer: {}", path);
-
-                // Launch the target executable with the specified working directory
-                // For MSYS2/Git Bash, set CHERE_INVOKING=1 to prevent cd to home directory
-                let mut cmd = Command::new(&target_exe);
-                cmd.args(target_args).current_dir(&path);
-
-                if needs_msys_env {
-                    info!("Detected MSYS2/Git Bash shell, setting CHERE_INVOKING environment");
-                    cmd.env("CHERE_INVOKING", "1")
-                       .env("MSYS2_PATH_TYPE", "inherit");
-                }
-
-                match cmd.spawn() {
-                    Ok(child) => {
-                        info!("Successfully launched {} with PID: {} in directory: {}", &target_exe, child.id(), path);
-                    }
-                    Err(e) => {
-                        error!("Failed to launch {} in directory {}: {:?}", &target_exe, path, e);
-                    }
-                }
-            }
+    match unsafe { active_window_path() } {
+        Ok(path) if !path.is_empty() => {
+            info!("Working directory from active window: {}", path);
+            launch(target_exe, target_args, Some(&path));
+        }
+        Ok(_) => {
+            warn!("Active window directory path is empty, launching without setting working directory");
+            launch(target_exe, target_args, None);
         }
         Err(e) => {
-            error!("Error getting directory from Explorer: {:?}", e);
-            warn!("Attempting to launch {} without setting working directory", &target_exe);
-
-            let needs_msys_env = is_msys_or_gitbash(&target_exe);
-
-            // Try to launch anyway without setting working directory
-            let mut cmd = Command::new(&target_exe);
-            cmd.args(target_args);
-
-            if needs_msys_env {
-                cmd.env("CHERE_INVOKING", "1")
-                   .env("MSYS2_PATH_TYPE", "inherit");
-            }
-
-            match cmd.spawn() {
-                Ok(child) => {
-                    info!("Successfully launched {} with PID: {} (fallback mode)", &target_exe, child.id());
-                }
-                Err(e) => {
-                    error!("Failed to launch {} in fallback mode: {:?}", &target_exe, e);
-                }
-            }
+            error!("Error getting directory from active window: {:?}", e);
+            launch(target_exe, target_args, None);
         }
     }
 
     Ok(())
+}
+
+fn launch(target_exe: &str, target_args: &[String], dir: Option<&str>) {
+    let mut cmd = Command::new(target_exe);
+    cmd.args(target_args);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+
+    // MSYS2/Git Bash would otherwise cd to the home directory; CHERE_INVOKING keeps the cwd.
+    if is_msys_or_gitbash(target_exe) {
+        cmd.env("CHERE_INVOKING", "1")
+            .env("MSYS2_PATH_TYPE", "inherit");
+    }
+
+    match cmd.spawn() {
+        Ok(child) => info!(
+            "Successfully launched {} with PID: {} (dir: {:?})",
+            target_exe,
+            child.id(),
+            dir
+        ),
+        Err(e) => error!(
+            "Failed to launch {} (dir: {:?}): {:?}",
+            target_exe, dir, e
+        ),
+    }
 }
