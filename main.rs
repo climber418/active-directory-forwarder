@@ -11,7 +11,8 @@ use log4rs::{
 };
 
 use std::env;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Check if the executable is MSYS2 or Git Bash that needs CHERE_INVOKING
@@ -27,12 +28,28 @@ fn is_msys_or_gitbash(exe_path: &str) -> bool {
         "clangarm64.exe" |
         "mingw64.exe" |
         "msys.exe" |
-        "ucrt64.exe"
+        "ucrt64.exe" |
+        "git-bash.exe"
     )
 }
 
 /// Launch the target executable, optionally inside `dir`.
 fn launch(target_exe: &str, target_args: &[String], dir: Option<&Path>) {
+    if let Some(dir) = dir {
+        if spawn_target(target_exe, target_args, Some(dir)) {
+            return;
+        }
+        warn!(
+            "Could not start {} in {}, retrying without a working directory",
+            target_exe,
+            dir.display()
+        );
+    }
+    spawn_target(target_exe, target_args, None);
+}
+
+/// Spawn once, returning whether it succeeded.
+fn spawn_target(target_exe: &str, target_args: &[String], dir: Option<&Path>) -> bool {
     let mut cmd = Command::new(target_exe);
     cmd.args(target_args);
     if let Some(dir) = dir {
@@ -46,34 +63,64 @@ fn launch(target_exe: &str, target_args: &[String], dir: Option<&Path>) {
     }
 
     match cmd.spawn() {
-        Ok(child) => info!(
-            "Successfully launched {} with PID: {} (dir: {:?})",
-            target_exe,
-            child.id(),
-            dir
-        ),
-        Err(e) => error!("Failed to launch {} (dir: {:?}): {:?}", target_exe, dir, e),
+        Ok(child) => {
+            info!(
+                "Successfully launched {} with PID: {} (dir: {:?})",
+                target_exe,
+                child.id(),
+                dir
+            );
+            true
+        }
+        Err(e) => {
+            error!("Failed to launch {} (dir: {:?}): {:?}", target_exe, dir, e);
+            false
+        }
+    }
+}
+
+/// Initialize file logging next to the executable.
+///
+/// Logging is best effort: a missing or read-only log directory must never stop
+/// the target from launching.
+fn init_logging() {
+    let log_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("logs")))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    let _ = fs::create_dir_all(&log_dir);
+    let log_file = log_dir.join("log.txt");
+
+    let json_encoder = Box::new(PatternEncoder::new("{d} [{l}] - {m}{n}"));
+    let file_appender = match FileAppender::builder()
+        .encoder(json_encoder)
+        .build(&log_file)
+    {
+        Ok(appender) => appender,
+        Err(e) => {
+            eprintln!("Failed to open log file {}: {e}", log_file.display());
+            return;
+        }
+    };
+
+    let config = match Config::builder()
+        .appender(Appender::builder().build("file", Box::new(file_appender)))
+        .build(Root::builder().appender("file").build(log::LevelFilter::Info))
+    {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("Failed to build log config: {e}");
+            return;
+        }
+    };
+
+    if let Err(e) = log4rs::init_config(config) {
+        eprintln!("Failed to initialize logging: {e}");
     }
 }
 
 fn main() {
-    // Create a custom JSON encoder
-    let json_encoder = Box::new(PatternEncoder::new("{d} [{l}] - {m}{n}"));
-
-    // Create a file appender with the custom encoder
-    let file_appender = FileAppender::builder()
-        .encoder(json_encoder)
-        .build("d:\\myproject\\win-dir-forwarder\\logs\\log.txt")
-        .unwrap();
-
-    // Create a log configuration with the file appender
-    let config = Config::builder()
-        .appender(Appender::builder().build("file", Box::new(file_appender)))
-        .build(Root::builder().appender("file").build(log::LevelFilter::Info))
-        .unwrap();
-
-    // Initialize the logger
-    log4rs::init_config(config).unwrap();
+    init_logging();
 
     // Parse command line arguments
     let args: Vec<String> = env::args().collect();

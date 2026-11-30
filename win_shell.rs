@@ -4,13 +4,13 @@
 use log::{info, warn};
 use std::path::PathBuf;
 
-use windows::core::Interface;
+use windows::core::{Interface, PWSTR};
 use windows::Win32::{
     Foundation::{BOOL, HWND, LPARAM},
     System::{
         Com::{
-            CoCreateInstance, CoInitializeEx, IDispatch, IServiceProvider, CLSCTX_LOCAL_SERVER,
-            COINIT_APARTMENTTHREADED,
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDispatch, IServiceProvider,
+            CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
         },
         Variant::VARIANT,
     },
@@ -322,6 +322,17 @@ fn to_browser(dispatch: &IDispatch) -> Option<IShellBrowser> {
     unsafe { service_provider.QueryService::<IShellBrowser>(&IShellBrowser::IID) }.ok()
 }
 
+/// Copy a shell-allocated `PWSTR` and release the native buffer.
+///
+/// `IShellItem::GetDisplayName` allocates with `CoTaskMemAlloc`; `to_string`
+/// only copies, so the buffer has to be freed exactly once afterwards.
+fn take_pwstr(value: PWSTR) -> String {
+    // SAFETY: `value` is owned by us; free it once, after the copy.
+    let result = unsafe { value.to_string() };
+    unsafe { CoTaskMemFree(Some(value.0 as *const core::ffi::c_void)) };
+    result.unwrap_or_default()
+}
+
 fn view_folder_path(shell_view: IShellView) -> String {
     let mut path = String::new();
 
@@ -336,13 +347,9 @@ fn view_folder_path(shell_view: IShellView) -> String {
 
     // Prefer the file system path, then fall back to the parsing name.
     if let Ok(display_name) = unsafe { folder.GetDisplayName(SIGDN_FILESYSPATH) } {
-        if let Ok(path_str) = unsafe { display_name.to_string() } {
-            path = path_str;
-        }
+        path = take_pwstr(display_name);
     } else if let Ok(display_name) = unsafe { folder.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) } {
-        if let Ok(path_str) = unsafe { display_name.to_string() } {
-            path = path_str;
-        }
+        path = take_pwstr(display_name);
     }
 
     path
